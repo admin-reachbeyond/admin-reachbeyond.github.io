@@ -555,6 +555,86 @@ function applyPreset(name) {
   fetchData();
 }
 
+// ---- location groups ----
+// Locations shown as ONE row on both tabs (Results and Budget pacing).
+// The combined row behaves like any other clinic: it counts in the totals,
+// the chart and the CSV. Member names match case-insensitively, and
+// "Subiaco (Perth)"-style names count too. Add more WA clinics here.
+const LOCATION_GROUPS = {
+  'WA': ['Perth', 'Subiaco']
+};
+
+function groupFor(name) {
+  const n = String(name || '').trim().toLowerCase();
+  for (const [group, members] of Object.entries(LOCATION_GROUPS)) {
+    if (n === group.toLowerCase()) return group;
+    if (members.some(m => { const x = m.trim().toLowerCase(); return n === x || n.startsWith(x + ' ('); })) return group;
+  }
+  return null;
+}
+
+const ADDITIVE_KEYS = ['cost', 'impressions', 'clicks', 'conversions'];
+
+function withRatios(o) {
+  o.avgCpc = o.clicks > 0 ? o.cost / o.clicks : 0;
+  o.ctr = o.impressions > 0 ? (o.clicks / o.impressions) * 100 : 0;
+  o.convRate = o.clicks > 0 ? (o.conversions / o.clicks) * 100 : 0;
+  o.costPerConversion = o.conversions > 0 ? o.cost / o.conversions : 0;
+  return o;
+}
+
+// Results tab: merges member rows (and their comparison figures) into one row.
+function groupResults() {
+  const groups = {}, out = [];
+  rows.forEach(r => {
+    const g = groupFor(r.location);
+    if (!g) { out.push(r); return; }
+    if (!groups[g]) {
+      groups[g] = { location: g, allocatedBudget: 0, cost: 0, impressions: 0, clicks: 0, conversions: 0 };
+      out.push(groups[g]);
+    }
+    groups[g].allocatedBudget += Number(r.allocatedBudget) || 0;
+    ADDITIVE_KEYS.forEach(k => { groups[g][k] += Number(r[k]) || 0; });
+  });
+  Object.values(groups).forEach(withRatios);
+  rows = out;
+
+  if (comparison && Array.isArray(comparison.byLocation)) {
+    const prev = {}, cmpOut = [];
+    comparison.byLocation.forEach(c => {
+      const g = groupFor(c.location);
+      if (!g) { cmpOut.push(c); return; }
+      if (!prev[g]) prev[g] = { cost: 0, impressions: 0, clicks: 0, conversions: 0 };
+      ADDITIVE_KEYS.forEach(k => { prev[g][k] += Number(c[k] && c[k].previous) || 0; });
+    });
+    Object.entries(prev).forEach(([g, p]) => {
+      withRatios(p);
+      const cur = groups[g] || withRatios({ cost: 0, impressions: 0, clicks: 0, conversions: 0 });
+      const entry = { location: g };
+      ADDITIVE_KEYS.concat(['avgCpc', 'ctr', 'convRate', 'costPerConversion']).forEach(k => {
+        entry[k] = { previous: p[k], pct: p[k] ? (((cur[k] || 0) - p[k]) / p[k]) * 100 : null };
+      });
+      cmpOut.push(entry);
+    });
+    comparison.byLocation = cmpOut;
+  }
+}
+
+// Conversion types card: adds member clinics' counts together per type.
+function groupConv(conv) {
+  if (!conv || !conv.byLocation) return;
+  const out = {};
+  Object.entries(conv.byLocation).forEach(([loc, types]) => {
+    const key = groupFor(loc) || loc;
+    if (!out[key]) out[key] = {};
+    Object.entries(types || {}).forEach(([t, v]) => {
+      if (typeof v === 'number') out[key][t] = (out[key][t] || 0) + v;
+      else if (!(t in out[key])) out[key][t] = v;
+    });
+  });
+  conv.byLocation = out;
+}
+
 // ---- fetch ----
 async function fetchData() {
   const urlBase = document.getElementById('scriptUrl').value.trim();
@@ -596,6 +676,9 @@ async function fetchData() {
     convA = json.convA || null;
     convB = json.convB || null;
     convError = json.convError || null;
+    groupResults();
+    groupConv(convA);
+    groupConv(convB);
     document.getElementById('lastSync').textContent = 'Synced ' + new Date().toLocaleTimeString();
     setStatus('Connected — ' + rows.length + ' locations.', 'ok');
     populateRangeInputs();
@@ -922,12 +1005,6 @@ const P_STORAGE_KEY = 'ads_allocated_budgets_v1';
 // points of the % expected by today; beyond that it is "Ahead" or "Behind".
 const PACE_TOLERANCE = 1;
 
-// Display-only rows that combine several locations. Appended after totals
-// are calculated, so they never affect the totals or the chart.
-const STATE_SUMMARIES = {
-  'WA State': ['Subiaco', 'Perth']
-};
-
 let pLocations = [], pEnriched = [], pAllocated = {}, pChartInst = null, pLastRaw = '';
 
 function pfmt(n) { return (n < 0 ? '-' : '') + sym() + Math.round(Math.abs(n)).toLocaleString(); }
@@ -984,7 +1061,7 @@ async function fetchPacing() {
     }
     if (!data.length) { setPacingStatus('Budget pacing: no data returned.', 'err'); return; }
 
-    pLocations = data;
+    pLocations = groupPacing(data);
     setPacingStatus('Budget pacing: connected — ' + pLocations.length + ' locations.', 'ok');
     renderPacingUnmatched(unmatchedCostP, unmatchedCampaignsP);
     renderPacingStale(sourceLastUpdated);
@@ -1035,28 +1112,27 @@ function renderPacingErrors(sourceErrors) {
     Object.entries(sourceErrors).map(([n, e]) => `${n}: ${e}`).join('<br>');
 }
 
-function buildStateSummaryRows(list) {
-  const out = [];
-  const exp = pExpectedPct(), dl = pDaysLeft();
-  Object.entries(STATE_SUMMARIES).forEach(([summaryLabel, members]) => {
-    const memberSet = members.map(m => m.trim().toLowerCase());
-    const parts = list.filter(c => memberSet.includes((c.location || '').trim().toLowerCase()));
-    if (!parts.length) return;
-    const platformBudget = parts.reduce((s, c) => s + (c.platformBudget || 0), 0);
-    const allocatedBudget = parts.reduce((s, c) => s + (c.allocatedBudget || 0), 0);
-    const allocatedDailyBudget = parts.reduce((s, c) => s + (c.allocatedDailyBudget || 0), 0);
-    const spent = parts.reduce((s, c) => s + (c.spent || 0), 0);
-    const platforms = {};
-    parts.forEach(c => Object.entries(c.platforms || {}).forEach(([p, v]) => {
-      if (!platforms[p]) platforms[p] = { spent: 0 };
-      platforms[p].spent += v.spent || 0;
-    }));
-    const varD = allocatedBudget - spent;
-    const pctUsed = allocatedBudget > 0 ? (spent / allocatedBudget) * 100 : 0;
-    const pl = paceLabel(allocatedBudget, pctUsed, exp);
-    const dailyNeeded = dl > 0 && allocatedBudget > 0 ? Math.max(0, (allocatedBudget - spent) / dl) : 0;
-    out.push({ location: summaryLabel, platformBudget, allocatedBudget, allocatedDailyBudget, spent, varD, pctUsed,
-               pace: pl.pace, label: pl.label, cls: pl.cls, dailyNeeded, platforms, synthetic: true, summaryOf: members });
+// Budget pacing: merges member locations into one normal row (counted in the
+// totals and the chart, with its own editable allocated budget). Until a
+// budget is typed for the combined row, it uses the members' budgets added up.
+function groupPacing(list) {
+  const groups = {}, out = [];
+  list.forEach(loc => {
+    const g = groupFor(loc.location);
+    if (!g) { out.push(loc); return; }
+    if (!groups[g]) {
+      groups[g] = { location: g, platformBudget: 0, allocatedBudget: 0, allocatedDailyBudget: 0, spent: 0, platforms: {} };
+      out.push(groups[g]);
+    }
+    const t = groups[g];
+    t.platformBudget += Number(loc.platformBudget) || 0;
+    t.allocatedBudget += Number(pAllocated[loc.location] || loc.allocatedBudget) || 0;
+    t.allocatedDailyBudget += Number(loc.allocatedDailyBudget) || 0;
+    t.spent += Number(loc.spent) || 0;
+    Object.entries(loc.platforms || {}).forEach(([p, v]) => {
+      if (!t.platforms[p]) t.platforms[p] = { spent: 0 };
+      t.platforms[p].spent += Number(v && v.spent) || 0;
+    });
   });
   return out;
 }
@@ -1066,7 +1142,6 @@ function calculatePacing() {
   const exp = pExpectedPct(), dl = pDaysLeft();
   let totalPlatform = 0, totalAllocated = 0, totalSpent = 0;
 
-  // Totals come ONLY from real locations; summary rows are added afterwards.
   pEnriched = pLocations.map(loc => {
     const pb = loc.platformBudget || 0;
     const ab = pAllocated[loc.location] || loc.allocatedBudget || 0;
@@ -1092,7 +1167,6 @@ function calculatePacing() {
   document.getElementById('pTableLabel').textContent =
     'Location pacing report — ' + MONTHS_SHORT[now.getMonth()] + ' ' + now.getFullYear() + ' to date';
 
-  pEnriched = pEnriched.concat(buildStateSummaryRows(pEnriched));
   renderPacingTable();
   if (activeTab === 'pacing') renderPacingChart();
 }
