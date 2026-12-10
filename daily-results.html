@@ -560,8 +560,15 @@ function applyPreset(name) {
 // The combined row behaves like any other clinic: it counts in the totals,
 // the chart and the CSV. Member names match case-insensitively, and
 // "Subiaco (Perth)"-style names count too. Add more WA clinics here.
+//
+// Double Bay and Ultimo (Dec 2026): moved from Account 2 to Account 1, where
+// the campaigns are named "... - NSW - Double Bay (Sydney)" / "Ultimo (Sydney)".
+// These entries keep the old "Double Bay" / "Ultimo" history and the new
+// "(Sydney)" campaigns in ONE row each, matched to the Budgets tab names.
 const LOCATION_GROUPS = {
-  'WA': ['Perth', 'Subiaco']
+  'WA': ['Perth', 'Subiaco'],
+  'Double Bay': ['Double Bay'],
+  'Ultimo': ['Ultimo']
 };
 
 function groupFor(name) {
